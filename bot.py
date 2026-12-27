@@ -86,19 +86,21 @@ TARGETS: dict[str, tuple[float, float, float, str]] = {
     "WILL_MANCHESTER_UNITED_WIN_THE_2026_27_EN_37E346E2_NO.POLYMARKET": (0.970, 0.940, 700, "sport"),
     "WILL_ASTON_VILLA_WIN_THE_2026_27_ENGLISH_D9130F6C_NO.POLYMARKET": (0.950, 0.910, 600, "sport"),
 }
+TICK_001 = {"WILL_THERE_BE_NO_CHANGE_IN_FED_INTEREST_AD820E18_YES.POLYMARKET"}
 THEME_CAPS = {"cuba": 2200.0, "iran": 1600.0, "btc": 1400.0, "fed": 1300.0,
               "leaders": 5200.0, "longdated": 2200.0, "war": 1500.0,
               "sport": 1300.0, "absurd": 1200.0, "policy": 1000.0, "tech": 600.0}
 
 
-def api(base: str, key: str, path: str, payload: dict | None = None) -> dict:
+def api(base: str, key: str, path: str, payload: dict | None = None,
+        method: str | None = None) -> dict:
     """One JSON call with retries; predicted.gg occasionally drops connections."""
     last: Exception | None = None
     for attempt in range(4):
         req = urllib.request.Request(
             base.rstrip("/") + path,
             data=json.dumps(payload).encode() if payload is not None else None,
-            method="POST" if payload is not None else "GET",
+            method=method or ("POST" if payload is not None else "GET"),
             headers={"Authorization": f"Bearer {key}", "User-Agent": UA,
                      "Content-Type": "application/json", "Accept": "application/json"},
         )
@@ -146,7 +148,7 @@ def main() -> int:
     account = api(base, key, "/v1/account")
     equity = fnum(account.get("equity"), START_EQUITY)
     positions = {p["symbol"]: p for p in api(base, key, "/v1/positions").get("items", [])}
-    orders = api(base, key, "/v1/orders").get("items", [])
+    orders = api(base, key, "/v1/orders?limit=200").get("items", [])
     resting: dict[str, float] = {}
     for order in orders:
         if order.get("status") in ("accepted", "open", "pending", "partially_filled") \
@@ -155,7 +157,21 @@ def main() -> int:
             if left > 0:
                 resting[order["symbol"]] = resting.get(order["symbol"], 0.0) + left * fnum(order.get("limit_price"))
 
-    held_cost = sum(fnum(p.get("qty")) * fnum(p.get("avg_entry_price") or p.get("average_price"))
+    # Cancel/repost each cycle: a resting bid is stale information (fills are
+    # asynchronous and a prior can be far from the market), so every cycle
+    # starts from held positions only and reposts at the current ladder price.
+    if not dry:
+        for order in orders:
+            if order.get("status") in ("accepted", "open", "pending") \
+                    and order.get("side") == "buy" and order.get("asset_class") == "prediction" \
+                    and fnum(order.get("filled_qty")) == 0:
+                try:
+                    api(base, key, f"/v1/orders/{order['id']}", method="DELETE")
+                except RuntimeError as exc:
+                    print(f"  cancel failed {order['symbol'][:40]}: {exc}", file=sys.stderr)
+        resting = {}
+
+    held_cost = sum(fnum(p.get("qty")) * fnum(p.get("avg_cost") or p.get("avg_entry_price"))
                     for p in positions.values())
     gross = held_cost + sum(resting.values())
     print(f"[{ts}] cycle {state['cycles']} equity={equity:.2f} positions={len(positions)} "
@@ -182,7 +198,7 @@ def main() -> int:
         qty = fnum(pos.get("qty"))
         if qty <= 0:
             continue
-        entry = fnum(pos.get("avg_entry_price") or pos.get("average_price"))
+        entry = fnum(pos.get("avg_cost") or pos.get("avg_entry_price"))
         mark = fnum(pos.get("mark_price") or pos.get("current_price"))
         if mark <= 0 and qty > 0:
             mark = fnum(pos.get("market_value")) / qty
@@ -202,11 +218,14 @@ def main() -> int:
             used = resting.get(symbol, 0.0)
             pos = positions.get(symbol)
             if pos:
-                used += fnum(pos.get("qty")) * fnum(pos.get("avg_entry_price") or pos.get("average_price"))
+                used += fnum(pos.get("qty")) * fnum(pos.get("avg_cost") or pos.get("avg_entry_price"))
             theme_used[theme] = theme_used.get(theme, 0.0) + used
         for symbol, (fair, ceiling, target_usd, theme) in TARGETS.items():
             pos = positions.get(symbol)
-            held = fnum(pos.get("qty")) * fnum(pos.get("avg_entry_price") or pos.get("average_price")) if pos else 0.0
+            if pos and fnum(pos.get("mark_price")) > 0 and fnum(pos.get("mark_price")) < ceiling - 0.10:
+                print(f"  SKIP {symbol[:44]} mark={fnum(pos.get('mark_price')):.3f} far under ceiling {ceiling:.3f}: market disagrees with prior, no add")
+                continue
+            held = fnum(pos.get("qty")) * fnum(pos.get("avg_cost") or pos.get("avg_entry_price")) if pos else 0.0
             committed = held + resting.get(symbol, 0.0)
             room = min(target_usd, PER_MARKET_CAP_USD) - committed
             room = min(room, THEME_CAPS.get(theme, 0.0) - theme_used.get(theme, 0.0))
@@ -215,6 +234,8 @@ def main() -> int:
                 continue
             step = int(state.setdefault("ladder", {}).get(symbol, 0))
             limit = min(ceiling, ceiling - 0.015 + step * LADDER_STEP)
+            tick = 0.01 if symbol in TICK_001 else 0.001
+            limit = int(limit / tick) * tick
             limit = round(limit, 3)
             tranche = max(MIN_ORDER_USD, room * TRANCHE_FRAC)
             qty = int(tranche / limit)
