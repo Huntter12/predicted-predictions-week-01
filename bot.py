@@ -35,13 +35,11 @@ BOT_STATE (default ./bot-state.json), DRY_RUN=1 to print without sending.
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
+import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -95,26 +93,36 @@ THEME_CAPS = {"cuba": 2200.0, "iran": 1600.0, "btc": 1400.0, "fed": 1300.0,
 
 def api(base: str, key: str, path: str, payload: dict | None = None,
         method: str | None = None) -> dict:
-    """One JSON call with retries; predicted.gg occasionally drops connections."""
-    last: Exception | None = None
+    """One JSON call via curl with retries.
+
+    urllib on this class of machine dies with IncompleteRead on larger
+    predicted.gg responses (the orders list especially); curl reads them
+    reliably, so the bot shells out to it. POST retries are safe: a repeated
+    client_order_id is refused by the venue rather than double-filled.
+    """
+    verb = method or ("POST" if payload is not None else "GET")
+    last = ""
     for attempt in range(4):
-        req = urllib.request.Request(
-            base.rstrip("/") + path,
-            data=json.dumps(payload).encode() if payload is not None else None,
-            method=method or ("POST" if payload is not None else "GET"),
-            headers={"Authorization": f"Bearer {key}", "User-Agent": UA,
-                     "Content-Type": "application/json", "Accept": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode())
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")[:300]
-            raise RuntimeError(f"HTTP {exc.code} {path}: {body}") from exc
-        except (urllib.error.URLError, ConnectionError, TimeoutError,
-                    http.client.IncompleteRead, http.client.RemoteDisconnected) as exc:
-            last = exc
-            time.sleep(2 * (attempt + 1))
+        cmd = ["curl", "-sS", "--max-time", "30", "-X", verb,
+               "-H", f"Authorization: Bearer {key}", "-H", f"User-Agent: {UA}",
+               "-H", "Content-Type: application/json",
+               "-w", "\n%{http_code}", base.rstrip("/") + path]
+        proc = subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None,
+                              capture_output=True, text=True, timeout=45)
+        body, _, code = proc.stdout.rpartition("\n")
+        if proc.returncode == 0 and code.isdigit():
+            if int(code) < 300:
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError:
+                    last = f"bad JSON from {path}"
+            elif int(code) < 500:
+                raise RuntimeError(f"HTTP {code} {path}: {body[:300]}")
+            else:
+                last = f"HTTP {code} {path}"
+        else:
+            last = proc.stderr.strip()[:200] or f"curl exit {proc.returncode}"
+        time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"{path} unreachable after retries: {last}")
 
 
