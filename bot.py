@@ -35,6 +35,7 @@ BOT_STATE (default ./bot-state.json), DRY_RUN=1 to print without sending.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -110,7 +111,8 @@ def api(base: str, key: str, path: str, payload: dict | None = None,
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:300]
             raise RuntimeError(f"HTTP {exc.code} {path}: {body}") from exc
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+        except (urllib.error.URLError, ConnectionError, TimeoutError,
+                    http.client.IncompleteRead, http.client.RemoteDisconnected) as exc:
             last = exc
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"{path} unreachable after retries: {last}")
