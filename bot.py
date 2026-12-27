@@ -107,6 +107,8 @@ def api(base: str, key: str, path: str, payload: dict | None = None,
                "-H", f"Authorization: Bearer {key}", "-H", f"User-Agent: {UA}",
                "-H", "Content-Type: application/json",
                "-w", "\n%{http_code}", base.rstrip("/") + path]
+        if payload is not None:
+            cmd += ["--data-binary", "@-"]
         proc = subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None,
                               capture_output=True, text=True, timeout=45)
         body, _, code = proc.stdout.rpartition("\n")
